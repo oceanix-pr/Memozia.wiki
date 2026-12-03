@@ -6,6 +6,10 @@
 
 ## 1. 工程与环境
 
+内置 Qwen3.5-2B 的 MLX 依赖需要 Xcode 的 Metal Toolchain。若编译器报告缺少该组件，在 Xcode 的 Settings → Components 安装，或使用 xcodebuild -downloadComponent MetalToolchain 下载。应用用户无需安装开发工具。
+
+MLXSwiftLM 从仓库的 `Vendor/mlx-swift-lm` 作为本地 SPM 包加载。该副本固定上游提交，已移除未使用的 Hugging Face 宏集成，构建和编辑器检查均保留 Xcode 的宏授权校验。更新此依赖后重新生成工程并解析依赖，核对 `Package.resolved` 中其余远程依赖的锁定信息。
+
 [project.yml](https://github.com/oceanix-pr/Memozia/blob/main/project.yml) 是 XcodeGen 配置源：`deploymentTarget`、`SWIFT_VERSION`、`xcodeVersion`、targets、签名与依赖均以它为准。
 当前声明 macOS 15 最低部署、Swift 6 语言模式和 Xcode 27 工程版本；构建工具链还需包含源码引用的新 SDK API。
 最低应用运行版本不等于开发机最低版本；不要沿用旧文档“macOS 13 + Xcode 16 即可构建”的假设。
@@ -41,7 +45,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Mem
 
 ## 3. 模型与首次运行
 
-- 首启隐私同意后展示按体验模式组织的功能引导；引导不再包含模型下载页。模型在实际使用时按需准备，专业模式也可在设置中管理。麦克风、语音识别、屏幕录制、辅助功能、提醒事项按功能请求。
+- 首启同意隐私政策后直接进入主窗口。「帮助 → 首次使用指引」提供当前模式的完整教程。需要本机模型时再询问下载，麦克风、系统录音、语音识别、屏幕录制、辅助功能和提醒事项在使用相应功能时请求。
 - 系统语音识别通过 `SystemTranscription` / `SystemTranscriptionService` 在 macOS 26+ 使用 SpeechAnalyzer；语言资产由系统按需管理，不依赖 Whisper 模型目录。`STTMode.defaultMode` 与体验模式解析器按系统能力决定默认引擎，旧系统保留 WhisperKit 路径。
 - 本地 Whisper 通过设置选择模型文件夹，默认目录由 `WhisperModelFolder.defaultPath` 提供；模型与 tokenizer 文件须完整，加载逻辑会解析子目录。
 - 设置页「下载模型」可按档位下载（`WhisperModelOption.catalog`），源可选 HuggingFace 官方或 HF-Mirror 镜像（默认镜像，见 `WhisperModelSource`）；下载走 `WhisperKit.download` 并显式传 endpoint，完成后从 `<模型文件夹>/models/<repo>/<档位>` 重命名到 `<模型文件夹>/<档位>`，随即加载该模型。下载任务经全局处理队列（`TaskCenter.whisperDownloadJob`），是**唯一支持真正暂停 / 续传**的任务：取消（含暂停触发的取消）保留已落盘分片与 `.cache` 元数据，继续时重新调度该步即从断点续传。
@@ -53,14 +57,15 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Mem
 
 | 脚本 | 用途 |
 |---|---|
-| [fix_onnxruntime_framework.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/fix_onnxruntime_framework.sh) | scheme build pre-action 提前修复布局，target preBuild 再次修复动态 framework 布局和引用 |
-| [verify_embedded_frameworks.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/verify_embedded_frameworks.sh) | postBuild 重签 Xcode Run/Test 会优先加载的构建目录框架，并校验 `SherpaOnnxC` 引用与签名 |
+| [fix_onnxruntime_framework.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/fix_onnxruntime_framework.sh) | scheme build pre-action 和 target preBuild 准备 ONNX Runtime 布局并安装 Sherpa no-TTS 构建 |
+| [verify_embedded_frameworks.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/verify_embedded_frameworks.sh) | postBuild 校验 App 与 Xcode Run/Test 副本的 Sherpa 版本和动态库引用，再重签并校验签名 |
 | [bump_build_number.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/bump_build_number.sh) | 发布前手动分配构建号，不在构建阶段运行 |
 | [bump_version.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/bump_version.sh) | 发布时手动 `patch` / `minor` / `major` 更新营销版本，之后重生成工程 |
 
 **ONNX Runtime 产物修复与校验**（启动崩溃防线）：
 
-- 上游 sherpa-onnx/onnxruntime 动态产物有两个打包问题：framework 用实体目录替代符号链接（嵌入后签名严格校验失败），以及 `SherpaOnnxC` 引用 `@rpath/libonnxruntime.dylib`（该 dylib 并不随包，启动即 `Library not loaded`）。
+- 上游 ONNX Runtime framework 包含需规范化的实体目录，Sherpa 动态库也需改用应用包中 ONNX Runtime framework 的路径，两处调整分别保证签名与启动加载。
+- [install_sherpa_no_tts.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/install_sherpa_no_tts.sh) 使用同版本官方 no-TTS macOS 构建的 C API 动态库，移除上游 SwiftPM 二进制静态编入的 eSpeak NG。首次准备时下载约 17 MB 归档并核对锁定的 SHA-256，随后从本次 SwiftPM 缓存复用。离线构建可将已下载的归档路径设为 `MEMOZIA_SHERPA_NO_TTS_ARCHIVE`。
 - `Versions/Current` 为实体目录还会在 Xcode 生成构建计划时触发 `Couldn't resolve framework symlink`，早于 target preBuild。`Memozia` scheme 的 build pre-action 因此先运行同一幂等修复脚本；保留 target 阶段兜底，文件操作失败立即报错。命令行也应使用 `-scheme Memozia`。
 - 修复脚本只定位**本次构建**的产物：`BUILD_DIR` / `BUILD_ROOT` 都是 `…/DerivedData/<工程>/Build/Products`（不含配置目录），`SourcePackages/artifacts` 位于其上级目录（`../../`）；另支持发布脚本显式传入的 `MEMOZIA_PACKAGE_CACHE_PATH`、`OBJROOT` 与仓库内 `.packages`（自定义 packageCachePath）。它不再遍历其他工程的 DerivedData；`install_name_tool` 修复失败会直接让构建失败。
 - SwiftPM 会同时生成 `$(CONFIGURATION_BUILD_DIR)` 副本与 App 嵌入副本。Xcode Run/Test 会通过 `DYLD_LIBRARY_PATH` 优先加载前者；`install_name_tool` 又会使上游签名失效，因此 postBuild 需用与 App 一致的身份重签构建目录副本。校验脚本同时检查两处的引用与签名，防止「构建成功、调试或测试启动即被 AMFI 终止」。
@@ -70,6 +75,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Mem
 `Scripts/fill_empty_l10n.py` 用于补齐 `Localizable.xcstrings` 的空条目：静态解析各 `add_*l10n*.py` 的 `add(源文, [20 语言])` 取值（**不执行**它们，部分脚本无 `__main__` 守卫、导入即写文件），只写当前缺少译文的键与缺失的 zh-Hans 源文条目，已有译文一律不覆盖；写入前校验占位符种类/数量与源文一致，并列出仍未覆盖的键。
 用户文案位于 `Localizable.xcstrings`；语言列表由 `knownRegions` 和实际资源决定。修改占位符需核对各语言类型。
 图标尺寸生成前核查当前源图路径及 Assets 引用，不依赖旧文档中的 `icon.png` 假设。
+应用图标使用 `Memozia/Resources/AppIcon.icon` 的原生 Icon Composer 资源。主界面空状态和设置页通过 `NSApplication.shared.applicationIconImage` 复用系统渲染后的应用图标，包含统一的圆角、折角和阴影。排查图标时同时检查 Icon Composer 渲染和实际应用的系统图标，不能只检查 PNG 或 `.icns`。资源更新需同步 `AppIcon.icon/Assets/Artwork.png`，并由 Xcode 生成旧系统回退图标。参见 [Apple 文档](https://developer.apple.com/documentation/xcode/creating-your-app-icon-using-icon-composer)。
 
 ## 5. 测试覆盖与验证边界
 
@@ -79,8 +85,18 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Mem
 - [WhisperModelDownloadTests.swift](https://github.com/oceanix-pr/Memozia/blob/main/MemoziaTests/WhisperModelDownloadTests.swift)：模型档位名（glob 唯一性/精确仓库目录名）、下载源端点与默认值、`HF_ENDPOINT` 写入、三件套就绪判定与档位隔离（均为纯逻辑，不联网）。
 - [LLMTitleGenerationTests.swift](https://github.com/oceanix-pr/Memozia/blob/main/MemoziaTests/LLMTitleGenerationTests.swift)：本地标题的能力协商、流式/完整 JSON 兼容、思考隔离、断流、超时与取消；默认仅离线测试。真实本地服务验证需设置 `TEST_RUNNER_MEMOZIA_VERIFY_LOCAL_TITLE=1`、`TEST_RUNNER_MEMOZIA_LOCAL_TITLE_URL`（本地 Base URL）和 `TEST_RUNNER_MEMOZIA_LOCAL_TITLE_MODEL`（模型 ID），并用 `-only-testing:MemoziaTests/LLMTitleGenerationTests` 运行；仅发送合成文本。
 - 不在文档维护测试数量或“永久通过”结论；以当前源码及实际执行结果为准。
+- `ProcessingReliabilityTests` 覆盖跨条目待办、镜像落盘、图片替换、录音写队列与任务引用释放。单独运行此套件并设置 `TEST_RUNNER_MEMOZIA_VERIFY_RECOVERY=1` 可以实际消费临时目录内的后台队列；加密用例使用 `TEST_RUNNER_MEMOZIA_EPHEMERAL_TEST_ENCRYPTION=1`。同时启用两项时，还验证删除录音或快捷笔记与提醒事项导出交错时保留已提交的提醒，且不重建已删除的文件夹；提醒事项使用替身服务。
+- `python3 Scripts/runtime_verify/benchmark_long_transcript.py <Memozia 可执行文件>` 在临时持久库中做首次与重复对账，逐次核对 3,000 个片段的归属。主线程最长延迟默认须低于 50 毫秒，可通过 `Memozia_MAINBLOCK_THRESHOLD_MS` 调整。此基准已纳入 `run_all.sh`。
 - `RecordingMergeTests` 用真实音频检查拼接顺序、不同采样率、转写偏移、待办与镜像保留、目录原子交换/回滚及失败不删原件。测试可设置 `TEST_RUNNER_MEMOZIA_EPHEMERAL_TEST_ENCRYPTION=1` 使用进程内随机测试密钥（仅 Debug 测试宿主生效，不访问用户 Keychain）；密文测试产物只适用于该进程。完整合并/删除/磁盘对账用例另需 `TEST_RUNNER_MEMOZIA_VERIFY_RECORDING_MERGE=1`，必须以 `-only-testing:MemoziaTests/RecordingMergeTests` 单独运行，避免异步存储根覆盖影响其他 suite。
 - 类型检查不覆盖链接、签名和运行时；音频设备、权限、Keychain、窗口、恢复及 worker 需按 [回归场景](https://github.com/oceanix-pr/Memozia/blob/main/docs/TECH_DEBT.md) 选择实测。
+
+`ArchitectureBoundaryTests` 验证模型端点授权、旧队列兼容、凭据读失败及 OCR 请求与流式还原。`BackgroundTaskQueueTests` 包含主队列缺失后从备份入队和认领的场景。
+
+`ArchitectureStorageTests` 运行真实临时文件与内存索引，验证临时浏览、分片和元数据写保护、卷离线及月份目录不可读时保留后台任务。它会覆盖进程级存储根，需单独执行，使用进程内测试密钥。
+
+```sh
+TEST_RUNNER_MEMOZIA_VERIFY_ARCHITECTURE=1 TEST_RUNNER_MEMOZIA_EPHEMERAL_TEST_ENCRYPTION=1 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Memozia.xcodeproj -scheme Memozia -configuration Debug -destination 'platform=macOS' test -only-testing:MemoziaTests/ArchitectureStorageTests
+```
 
 ## 6. SDK 兼容经验
 
@@ -97,10 +113,24 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Mem
 | worker 调试 | 应用可执行文件 `--background-worker` 会真实消费持久队列，仅对隔离测试数据使用；协议见架构 §3 |
 | 提醒事项 URL | `reminders_url_diagnostic` 偏好控制 RemindersURLDiagnostic；诊断文件不作为常驻上下文 |
 | 长录音保存失败 | 检查句柄数、磁盘和 PersistenceReporting 日志；启动 fd 限制提升见 ProcessLimits |
-| 系统音频无声 | 检查屏幕录制权限、重启提示和首包 PTS 对齐 |
+| 系统音频无声 | 检查系统录音权限、声音输出设备和首包 host time |
 | 热键/语言不生效 | 检查用户热键配置、系统冲突；语言设置写 AppleLanguages 后重启 |
 | TCC 调试 | 仅明确的开发排障使用 DEBUG 清理路径，不在发布版自动重置授权 |
 
-独立发布前须配置更新源、公钥、签名与有效联系渠道；验收见 [发布检查](https://github.com/oceanix-pr/Memozia/blob/main/docs/RELEASE_CHECKLIST.md)。
+独立更新源、公钥和签名更新包的流程见 [GitHub 发布](https://github.com/oceanix-pr/Memozia/blob/main/docs/GITHUB_RELEASE.md)；Developer ID、公证及有效联系渠道的验收见 [发布检查](https://github.com/oceanix-pr/Memozia/blob/main/docs/RELEASE_CHECKLIST.md)。
+
+发布前应重映射源码与 DerivedData 路径，并在签名前剥离调试信息。构建后检查主程序、辅助进程及嵌套框架，确认安装包不包含本机用户目录、凭据和用户数据。构建日志、原始测试报告、截图与录屏需单独审查。分发方式和更新源验收见 [GitHub 发布](https://github.com/oceanix-pr/Memozia/blob/main/docs/GITHUB_RELEASE.md)。
 
 发布、许可证与开源准备统一见 [发布检查](https://github.com/oceanix-pr/Memozia/blob/main/docs/RELEASE_CHECKLIST.md)。
+
+## 8. GitHub 安全检查
+
+当前 [CI 工作流](https://github.com/oceanix-pr/Memozia/blob/main/.github/workflows/ci.yml) 会在界面测试后尝试上传 `UI-*.xcresult`。报告可能包含截图、桌面录屏、辅助功能界面文本及本机路径。推送前应核对运行环境与报告内容，避免真实用户数据进入自动上传。需要限制外发时，可保留测试执行，将原始日志和报告留在运行机，仅公开步骤结果。
+
+[安全扫描工作流](https://github.com/oceanix-pr/Memozia/blob/main/.github/workflows/codeql.yml) 在默认分支推送、PR、每周定时及手动触发时运行：CodeQL 分析 Python 与 GitHub Actions；Swift/Objective-C 源码由 mobsfscan 进行安全模式检查，结果以 SARIF 发布到仓库的 **Security and quality → Code scanning**。mobsfscan 是固定提交的 LGPL-3.0 开源 CI 工具，其依赖由上游锁文件安装，不随应用分发，不增加安装包体积；规则检查不能等同于编译跟踪或完整数据流分析。解析不完整的文件会在运行摘要、注解和 SARIF 中标明覆盖缺口；执行错误会让任务失败。
+
+GitHub 当前[不支持 macOS 27 / Xcode 27 的 CodeQL 构建跟踪](https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/)，因此没有为扫描降低应用所需的 SDK，也不将 Swift 规则检查标作 CodeQL 分析。应用的构建与 `Verify Embedded Frameworks` 继续由 CI 和发布流程执行。
+
+[Swift 规则配置](https://github.com/oceanix-pr/Memozia/blob/main/.github/mobsf.yml) 排除与 macOS 开源桌面项目无关的移动端键盘、越狱及反逆向控制。凭据、随机数与传输安全规则保留；单条误报须结合源码和系统 API 文档核对，并在 GitHub 告警中记录理由。
+
+Dependabot 漏洞告警读取已提交的 `Package.resolved` 与工作流依赖。[Dependabot 配置](https://github.com/oceanix-pr/Memozia/blob/main/.github/dependabot.yml) 每周为 GitHub Actions 依赖提出更新 PR；SPM 依赖继续通过 `project.yml`、XcodeGen 和依赖锁文件的现有流程更新。自动检查与告警不等于完成漏洞修复或人工安全审计。

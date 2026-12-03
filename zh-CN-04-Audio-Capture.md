@@ -9,7 +9,7 @@
 ```
 MeetingRecorderService（总控，@MainActor @Observable 单例）
  ├── MicCaptureService         麦克风：AVAudioEngine + AVAudioFile（CAF/PCM 分片）
- ├── SystemAudioCaptureService 系统音频：ScreenCaptureKit + AVAssetWriter（WAV/PCM 分片）
+ ├── SystemAudioCaptureService 系统音频：Core Audio 进程 tap + AVAssetWriter（WAV/PCM 分片）
  ├── AppMuteDetector           会议 App 静音按钮检测（AX 轮询）
  ├── MicMuteMonitor            系统麦克风静音监听（CoreAudio）
  └── AudioConverter            时长探测 / 格式转换（AVAssetReader/Writer）
@@ -36,11 +36,13 @@ MeetingRecorderService（总控，@MainActor @Observable 单例）
 
 | 方法 | 职责 |
 |------|------|
-| `startRecording(config:)` | 磁盘预检（≥500MB）→ 创建 `~/Documents/Memozia/yyyy-MM/yyyyMMddHHmmss[-N]/` → 按 source 启动 microphone/systemAudio/mixed 采集 → macOS 系统音频权限预检；返回最终文件 URL |
+| `startRecording(config:)` | 检查磁盘余量；需要电脑声音时先准备系统音频 tap，再分配条目目录并按所选来源启用写入 |
 | `stopRecording()` | 停止计时器/静音监听/全部采集 → `mergeSegments()` 合并 → 返回最终 m4a URL；保存失败与历史采集提醒分别交给 UI；已恢复的中断不再触发错误弹窗 |
 | 分片轮转 | 每 300s 触发：mic 同步 `rotateSegment()`、sys 异步 `rotateWriter()`；**轮转失败保留旧分片继续写入**，保障不丢数据 |
 | `mergeSegments()` | 过滤可播放分片（校验时长/音轨，跳过损坏与静音空段）→ **混合模式下先逐片做参考回声消除**（见 §7）→ 优先 `AVMutableComposition` 双轨混音 → `AVAssetExportSession` 导出 m4a（macOS 15+ async `export(to:as:)`）→ 失败回退单轨拼接 → 正常完整合并清理分片，降级或采集故障保留原片。收尾拆成「检查分片 → 回声消除 → 混音导出 → 保存」四阶段（`mergePhase`），供界面显示当前进度 |
 | `finalizeForTermination()` | App 退出时紧急收尾：finalize 临时文件（不完整分片下次启动经 FileSyncService 校验恢复合并） |
+
+`startRecording(config:)` 在首次异步等待前设置 `isStarting`。工具栏、菜单栏和快捷键共用启动请求。系统录音被拒绝或超时时，主窗口和菜单栏提供「打开系统设置」与「本次仅录麦克风」。用户可重新发起录音。
 
 ### 1.4 易回归约束
 
@@ -68,7 +70,9 @@ MeetingRecorderService（总控，@MainActor @Observable 单例）
 
 **写入格式**：Linear PCM、采样率和声道数取自当前输入设备、16-bit、非浮点、非 big-endian、非 interleaved。文件处理格式必须与 tap 缓冲匹配；输入设备格式变化时不能继续写入旧格式的分片。
 
-**线程安全与停止**：引擎及节点控制、运行状态读取均在 MainActor；tap 闭包保持非 MainActor。`MicCaptureFileStore` 用同一把锁保护文件替换、tap 标识撤销及实际写入：旧 tap 迟到缓冲不能写入新文件；成功确认与写失败还须复核 tap/会话标识。每个 tap 独立持有静音零缓冲池。停止先取消首包等待并使会话失效，再撤销写入、移除观察者/tap、释放引擎和文件；下一次录音不复用旧引擎。启动/恢复尝试失败仅清理空壳，已有数据的分片及读取失败的文件保留。
+三声道及更多声道重新协商采样率时，`captureFormat` 保留现有匹配的声道布局，无布局则使用离散声道布局，显式构造 Float32 格式；不能只向默认单/双声道布局的初始化器传声道数，否则内建三麦克风阵列也会被误判为设备断开。`MicCaptureRestartTests.multiChannelFormatPreservesChannelsAndWritesPlayableCAF` 覆盖三/四声道采样率变化及各声道真实文件写入、回读。
+
+引擎和节点由 MainActor 管理。tap 回调把采样复制到本次独占的缓冲，静音时写零，再交给 `MicCaptureFileStore` 的串行写队列。队列最多容纳 32 包，已接收的写入排在轮转与关闭之前。队列满时记录丢失帧并上报写入故障，撤销 tap 时输出本轮回调耗时的 P99 上界。恢复以当前 tap 已成功落盘的非空缓冲为准。停录会撤销接收资格、排空写队列并释放引擎。
 
 **麦克风设备选择**：`MicrophoneDeviceRegistry`（[MicrophoneDeviceRegistry.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/MicrophoneDeviceRegistry.swift)）负责枚举系统输入设备、按 UID 持久化选择、把设备绑定到引擎输入节点。
 
@@ -91,27 +95,26 @@ MeetingRecorderService（总控，@MainActor @Observable 单例）
 
 源码：[SystemAudioCaptureService.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/SystemAudioCaptureService.swift)
 
-基于 **ScreenCaptureKit**（录系统音频也需要"屏幕录制"权限，系统要求时需重启生效）。`ScreenCaptureAuthorization` 保留 Core Graphics 无弹窗预检作诊断，但启动以 ScreenCaptureKit 的实际授权结果为准，不能在预检为 false 时发起申请后立即报错。授权等待支持取消和 60 秒上限；迟到结果不启动采集。混合录音先完成此授权，再启动麦克风；系统音频服务的启动预约按代次隔离，旧授权请求返回后不能释放或接管新请求。
+[SystemAudioTap.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/SystemAudioTap.swift) 建立私有 Core Audio tap。仅系统音频和混合模式请求系统录音权限；仅麦克风直接启动。启动最多等待 60 秒，Core Audio 启动成功后即可创建条目和启动麦克风；没有其他应用播放声音时也可开始会议。
 
 | 方法 | 职责 |
 |------|------|
-| 启动采集 | 权限检查 → 创建 `SCStream`：`capturesAudio=true`、2 声道、48kHz、`excludesCurrentProcessAudio=true`（防回授）→ 注册音频 + 占位屏幕输出 |
-| `SCStreamOutput` 回调 | 只处理 `.audio` 样本；**首包 PTS 启动 writer 会话**（SCStream 时间戳不从 0 开始，固定 `.zero` 会开头空白/与麦克风轨错位）→ `input.append(sampleBuffer)`（写入前检查 `isReadyForMoreMediaData`） |
+| 启动采集 | 私有立体声 tap 排除本进程播放。聚合设备的唯一输入是 tap，读实际 PCM 格式后启动 I/O |
+| I/O 回调 | 复制 HAL 借出的 PCM。写入队列将各输出设备的缓冲统一为 48 kHz 双声道，用首包 host time 启动 writer。队列积压时有界丢包并报告 |
 | `rotateWriter()` | 分片轮转：关闭当前 AVAssetWriter、开启新分片文件（异步） |
 
 **写入格式**：AVAssetWriter 输出 WAV/PCM，48kHz、2 声道、16-bit、`expectsMediaDataInRealTime = true`。
 
 **状态机与清理（重要）**：采集状态是显式的 `idle / starting / running / reconnecting / stopping / failed`，**清理依据是「资源是否存在」而不是某个布尔标志**：
 
-- `start()` 先安装 `SCStream`/writer，再 `await startCapture()`；`startCapture()` 抛错时立即回滚（停流 + finalize writer + 归还 idle），不把残留 writer 留在状态里。
-- SCStream 异常停止回调只把状态标为 `failed`，**保留** writer/stream 引用：writer 仍需在 `stop()` 里 finalize（否则当前分片容器不完整、文件句柄泄漏），唤醒重连也依赖它继续写当前分片。
+- 启动失败、超时或取消时，撤销当前 tap 并在其控制队列依次释放 I/O 回调、聚合设备和 tap。
+- 运行中断保留当前 writer，停止时封存 WAV。唤醒时重建 tap，收到首个成功写入的样本后确认恢复。
 - `stop()` 幂等：没有资源就是空操作，并且只在仍处于 `stopping` 时归位 `idle`，不会踩掉并发启动的新会话。
-- 旧实现只有单个 `isCapturing` 标志且 `stop()` 以它为准，上述两条路径都会判定「无需清理」直接返回，遗留未 finalize 的分片与旧 stream。
 
 **睡眠恢复与告警**：
 
 - 事件携带采集代次；停止、重连和 writer 轮转会使旧代次失效。`MeetingRecorderService` 在 MainActor 接收事件时同时复查录音会话及采集代次，旧回调不得覆盖恢复结果或污染下一次录音。主动停止/替换的旧流回调只记 debug；有效断流日志记录错误域与错误码。
-- 睡眠恢复按本次声源与仍存在的资源判断，不依赖瞬时 `capturing`（断流可能先于睡眠通知）。用户主动停止系统共享后不因睡眠唤醒自动重开共享。恢复由 30 秒看门狗兜底，超时/取消撤销对应恢复代次；迟到新流不得重新接管。
+- 睡眠恢复按本次声源与仍存在的资源判断，不依赖瞬时 `capturing`（断流可能先于睡眠通知）。恢复由 30 秒看门狗兜底，超时/取消撤销对应恢复代次；迟到新流不得重新接管。
 - 新流启动且 writer 可写后仍处于等待确认状态，成功写入首个音频样本才确认恢复；睡眠间隙的麦克风静音补写绑定原文件，停录或换片后不再向另一文件继续补写。
 - [RecordingCaptureHealth.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Models/RecordingCaptureHealth.swift) 分开记录当前状态与历史影响：系统音频（睡眠、断流、写入失败、丢样本）与麦克风设备（`unavailable / recovering / active`）各一组。恢复只更新横幅与「当前状态」，**不清除曾经缺口的记录**；恢复成功后 `MeetingRecorderService` 结算独立保存的「麦克风恢复失败」告警，保留磁盘/写入等其他错误，避免同一次恢复故障在停录时重复提示。停止时汇总最终影响，不重复显示「录音将继续」的旧提示。`RecordingCaptureReport` 保存观察到的音轨中断区间、恢复确认、麦克风最近成功写入时间与区间内静音证据；这些区间不等于精确的声音丢失时长。正常切换并立即恢复不生成缺口记录；全程静音且已恢复的中断按信息展示，不宣称丢失说话内容。同类实时告警去抖，不同故障互不屏蔽。
 
@@ -189,7 +192,7 @@ C 回调桥接：`Unmanaged.passUnretained` 传 self，回调内 `Task { @MainAc
         ├─ 磁盘预检（≥500MB，不足抛错）
         ├─ 原子建目录 ~/Documents/Memozia/yyyy-MM/yyyyMMddHHmmss[-N]/（分片直接在条目目录）
         ├─ source == .microphone → MicCaptureService.start（engine+tap）
-        ├─ source == .systemAudio → SystemAudioCaptureService.start（SCStream）
+        ├─ source == .systemAudio → SystemAudioCaptureService.start（Core Audio tap）
         ├─ source == .mixed → 两路并行
         ├─ 启动 elapsed 计时器 + 磁盘复检定时器（<1GB 警告、<200MB 请求停止保存）
         ├─ 启动 AppMuteDetector（AX 轮询）+ MicMuteMonitor（CoreAudio）

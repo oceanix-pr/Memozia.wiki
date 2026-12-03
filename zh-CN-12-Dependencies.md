@@ -11,7 +11,7 @@
 | **WhisperKit**（argmaxinc/argmax-oss-swift） | from 0.9.0 | WhisperKit | 本地语音转写（CoreML 推理） | 模型经 `HF_ENDPOINT=https://hf-mirror.com` 镜像下载 |
 | **Sparkle** | exact 2.10.0 | Sparkle | 应用更新检查、签名校验与安装 | 仅 macOS 直发；MIT 及随附第三方声明，完整声明随 App 分发；体积须随 Release 实测 |
 | **KeychainAccess**（kishikawakatsumi） | from 4.2.2 | KeychainAccess | API Key / AES 密钥存取 | `.accessibility(.afterFirstUnlock)` |
-| **SherpaOnnx**（k2-fsa/sherpa-onnx） | 固定 revision（见 project.yml） | **sherpa-onnx-shared** | 说话人分离（pyannote segmentation + 3D-Speaker embedding，CPU） | 用 shared 动态产品：静态 onnxruntime 产物是 ar archive 非标准 framework，嵌入签名会失败；通过固定提交避免上游变化破坏可复现性，升级后回归分离链路 |
+| **SherpaOnnx**（k2-fsa/sherpa-onnx） | v1.13.6 固定提交（见 project.yml） | **sherpa-onnx-shared** | 说话人分离（pyannote segmentation + 3D-Speaker embedding，CPU） | SwiftPM 提供 Swift 模块、头文件和 ONNX Runtime。应用使用同版本官方 macOS no-TTS 动态库 |
 
 `.packages/` 目录是 SPM 本地缓存（checkouts），非工程内容。
 
@@ -19,21 +19,23 @@
 
 ### SherpaOnnx 的特殊构建处理
 
-`Scripts/fix_onnxruntime_framework.sh`（preBuild 脚本）：上游 onnxruntime shared xcframework 布局非标准（实体目录替代符号链接），构建前规范为标准 framework 布局 + 修正 dylib 引用，否则嵌入后 CodeSign 严格校验失败。
+`Scripts/fix_onnxruntime_framework.sh` 在构建前规范 ONNX Runtime 的 framework 布局，并安装经 SHA-256 校验的 Sherpa no-TTS 动态库。该库保留说话人分离 ABI，体积约 5.9 MiB。构建结束时检查 App 和调试产物中的副本。随应用分发的许可证见 [第三方许可](https://github.com/oceanix-pr/Memozia/blob/main/THIRD_PARTY_NOTICES.md)。
 
 ## 2. 系统框架依赖
+
+内置 Qwen3.5-2B 使用 MLXSwiftLM（MLXVLM、MLXLMCommon）及固定版本的 MLXSwift（MLX），用于 Apple Silicon 本机图文推理。MLXSwiftLM 通过 本地 SPM 包 `Vendor/mlx-swift-lm` 固定上游源码及补丁，移除未使用的 Hugging Face 宏集成，让 Xcode 在保持宏未授权的情况下正常检查工作区；来源提交与升级方式见该目录说明。两者采用 MIT 许可，声明随应用分发；分词器复用现有 swift-transformers。原生推理代码及 Metal 资源会增加应用体积，精确增量需随 Release 构建测量。约 1.75 GB 的 4 位模型文件单独下载，不计入应用包体积。
 
 | 框架 | 使用方 |
 |------|--------|
 | SwiftUI / SwiftData | 全 UI + 持久化 |
 | AVFoundation | 麦克风采集（AVAudioEngine/AVAudioFile）、写入（AVAssetWriter）、混音（AVMutableComposition/AVAssetExportSession）、时长探测（AVAssetReader） |
-| ScreenCaptureKit | 系统音频采集（SCStream）+ 截图冻结/直拍（SCScreenshotManager、SCShareableContent） |
+| ScreenCaptureKit | 录屏（SCStream）与截图冻结/直拍（SCScreenshotManager、SCShareableContent） |
 | Vision | OCR（VNRecognizeTextRequest） |
 | Speech | 系统语音识别（SpeechAnalyzer / SpeechTranscriber，macOS 26+，语言资产由系统管理） |
 | CryptoKit | AES-GCM 加密 |
 | AppKit | 菜单栏（NSStatusItem）、截图面板（NSPanel/NSView）、窗口管理、分享（NSSharingServicePicker） |
 | Carbon（HIToolbox） | 全局热键（RegisterEventHotKey） |
-| CoreAudio | 麦克风静音监听（kAudioDevicePropertyMute） |
+| CoreAudio | 系统音频进程 tap、麦克风静音监听（kAudioDevicePropertyMute） |
 | ApplicationServices（AXUIElement） | 会议 App 静音按钮检测 |
 | EventKit | 提醒事项写入（EKReminder） |
 | Metal | 批量转写并发估算（recommendedMaxWorkingSetSize）——批量入口已下线，仅遗留辅助 `calculateMaxConcurrency` 使用，暂无调用方 |

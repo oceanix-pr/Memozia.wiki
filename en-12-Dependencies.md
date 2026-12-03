@@ -21,19 +21,21 @@ Package declarations live in [project.yml](https://github.com/oceanix-pr/Memozia
 
 The pre-build [fix_onnxruntime_framework.sh](https://github.com/oceanix-pr/Memozia/blob/main/Scripts/fix_onnxruntime_framework.sh) repairs upstream framework layout (real directories where symlinks are required) and dynamic-library references. Without this, strict signing or launch can fail. The post-build verifier is mandatory; see [Build and Run](en-13-Build-and-Run).
 
+The built-in Qwen3.5-2B path uses `MLXVLM` and `MLXLMCommon` from `Vendor/mlx-swift-lm`. The local SPM package pins the upstream source and removes unused Hugging Face macro integration. Xcode macro authorization checks remain enabled. MLXSwift and other remote dependencies retain their `Package.resolved` pins. Both MLX packages use MIT licensing. Their Metal/native resources add application bytes. The roughly 1.75 GB quantized model downloads separately.
+
 ## 2. System frameworks
 
 | Framework | Usage |
 |---|---|
 | SwiftUI / SwiftData | UI and persistence |
 | AVFoundation | AVAudioEngine/AVAudioFile capture, AVAssetWriter, composition/export, duration inspection |
-| ScreenCaptureKit | System audio through SCStream; capture/freeze through SCScreenshotManager and SCShareableContent |
+| ScreenCaptureKit | Screen video through SCStream; capture/freeze through SCScreenshotManager and SCShareableContent |
 | Vision | VNRecognizeTextRequest OCR |
 | Speech | SpeechAnalyzer/SpeechTranscriber, macOS 26+, system-managed language assets |
 | CryptoKit | AES-GCM |
 | AppKit | Status item, screenshot panels/views, windows, NSSharingServicePicker |
 | Carbon / HIToolbox | RegisterEventHotKey global shortcuts |
-| CoreAudio | Microphone mute-property observation |
+| CoreAudio | System audio process taps and microphone mute-property observation |
 | ApplicationServices | AXUIElement meeting-app mute detection |
 | EventKit | EKReminder creation |
 | Metal | `recommendedMaxWorkingSetSize` in unused legacy batch-concurrency helper |

@@ -9,7 +9,7 @@
 ```
 MeetingRecorderService（總控，@MainActor @Observable 單例）
  ├── MicCaptureService         麥克風：AVAudioEngine + AVAudioFile（CAF/PCM 分片）
- ├── SystemAudioCaptureService 系統音訊：ScreenCaptureKit + AVAssetWriter（WAV/PCM 分片）
+ ├── SystemAudioCaptureService 系統音訊：Core Audio 程序 tap + AVAssetWriter（WAV/PCM 分片）
  ├── AppMuteDetector           會議 App 靜音按鈕檢測（AX 輪詢）
  ├── MicMuteMonitor            系統麥克風靜音監聽（CoreAudio）
  └── AudioConverter            時長探測 / 格式轉換（AVAssetReader/Writer）
@@ -36,11 +36,13 @@ MeetingRecorderService（總控，@MainActor @Observable 單例）
 
 | 方法 | 職責 |
 |------|------|
-| `startRecording(config:)` | 磁碟預檢（≥500MB）→ 建立 `~/Documents/Memozia/yyyy-MM/yyyyMMddHHmmss[-N]/` → 按 source 啟動 microphone/systemAudio/mixed 採集 → macOS 系統音訊許可權預檢；返回最終檔案 URL |
+| `startRecording(config:)` | 檢查磁碟餘量；需要電腦聲音時先準備系統音訊 tap，再分配條目目錄並按所選來源啟用寫入 |
 | `stopRecording()` | 停止計時器/靜音監聽/全部採集 → `mergeSegments()` 合併 → 返回最終 m4a URL；儲存失敗與歷史採集提醒分別交給 UI；已恢復的中斷不再觸發錯誤彈窗 |
 | 分片輪轉 | 每 300s 觸發：mic 同步 `rotateSegment()`、sys 非同步 `rotateWriter()`；**輪轉失敗保留舊分片繼續寫入**，保障不丟資料 |
 | `mergeSegments()` | 過濾可播放分片（校驗時長/音軌，跳過損壞與靜音空段）→ **混合模式下先逐片做參考回聲消除**（見 §7）→ 優先 `AVMutableComposition` 雙軌混音 → `AVAssetExportSession` 匯出 m4a（macOS 15+ async `export(to:as:)`）→ 失敗回退單軌拼接 → 正常完整合並清理分片，降級或採集故障保留原片。收尾拆成「檢查分片 → 回聲消除 → 混音匯出 → 儲存」四階段（`mergePhase`），供介面顯示當前進度 |
 | `finalizeForTermination()` | App 退出時緊急收尾：finalize 臨時檔案（不完整分片下次啟動經 FileSyncService 校驗恢復合併） |
+
+`startRecording(config:)` 在首次非同步等待前設定 `isStarting`。工具欄、選單欄和快捷鍵共用啟動請求。系統錄音被拒絕或超時時，主視窗和選單欄提供「開啟系統設定」與「本次僅錄麥克風」。使用者可重新發起錄音。
 
 ### 1.4 易迴歸約束
 
@@ -68,7 +70,9 @@ MeetingRecorderService（總控，@MainActor @Observable 單例）
 
 **寫入格式**：Linear PCM、取樣率和聲道數取自當前輸入裝置、16-bit、非浮點、非 big-endian、非 interleaved。檔案處理格式必須與 tap 緩衝匹配；輸入裝置格式變化時不能繼續寫入舊格式的分片。
 
-**執行緒安全與停止**：引擎及節點控制、執行狀態讀取均在 MainActor；tap 閉包保持非 MainActor。`MicCaptureFileStore` 用同一把鎖保護檔案替換、tap 標識撤銷及實際寫入：舊 tap 遲到緩衝不能寫入新檔案；成功確認與寫失敗還須複核 tap/會話標識。每個 tap 獨立持有靜音零緩衝池。停止先取消首包等待並使會話失效，再撤銷寫入、移除觀察者/tap、釋放引擎和檔案；下一次錄音不復用舊引擎。啟動/恢復嘗試失敗僅清理空殼，已有資料的分片及讀取失敗的檔案保留。
+三聲道及更多聲道重新協商取樣率時，`captureFormat` 保留現有匹配的聲道佈局，無佈局則使用離散聲道佈局，顯式構造 Float32 格式；不能只向預設單/雙聲道佈局的初始化器傳聲道數，否則內建三麥克風陣列也會被誤判為裝置斷開。`MicCaptureRestartTests.multiChannelFormatPreservesChannelsAndWritesPlayableCAF` 覆蓋三/四聲道取樣率變化及各聲道真實檔案寫入、回讀。
+
+引擎和節點由 MainActor 管理。tap 回撥把取樣複製到本次獨佔的緩衝，靜音時寫零，再交給 `MicCaptureFileStore` 的序列寫佇列。佇列最多容納 32 包，已接收的寫入排在輪轉與關閉之前。佇列滿時記錄丟失幀並上報寫入故障，撤銷 tap 時輸出本輪迴調耗時的 P99 上界。恢復以當前 tap 已成功落盤的非空緩衝為準。停錄會撤銷接收資格、排空寫佇列並釋放引擎。
 
 **麥克風裝置選擇**：`MicrophoneDeviceRegistry`（[MicrophoneDeviceRegistry.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/MicrophoneDeviceRegistry.swift)）負責列舉系統輸入裝置、按 UID 持久化選擇、把裝置繫結到引擎輸入節點。
 
@@ -91,27 +95,26 @@ MeetingRecorderService（總控，@MainActor @Observable 單例）
 
 原始碼：[SystemAudioCaptureService.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/SystemAudioCaptureService.swift)
 
-基於 **ScreenCaptureKit**（錄系統音訊也需要"螢幕錄製"許可權，系統要求時需重啟生效）。`ScreenCaptureAuthorization` 保留 Core Graphics 無彈窗預檢作診斷，但啟動以 ScreenCaptureKit 的實際授權結果為準，不能在預檢為 false 時發起申請後立即報錯。授權等待支援取消和 60 秒上限；遲到結果不啟動採集。混合錄音先完成此授權，再啟動麥克風；系統音訊服務的啟動預約按代次隔離，舊授權請求返回後不能釋放或接管新請求。
+[SystemAudioTap.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/SystemAudioTap.swift) 建立私有 Core Audio tap。僅系統音訊和混合模式請求系統錄音許可權；僅麥克風直接啟動。啟動最多等待 60 秒，Core Audio 啟動成功後即可建立條目和啟動麥克風；沒有其他應用播放聲音時也可開始會議。
 
 | 方法 | 職責 |
 |------|------|
-| 啟動採集 | 許可權檢查 → 建立 `SCStream`：`capturesAudio=true`、2 聲道、48kHz、`excludesCurrentProcessAudio=true`（防回授）→ 註冊音訊 + 佔位螢幕輸出 |
-| `SCStreamOutput` 回撥 | 只處理 `.audio` 樣本；**首包 PTS 啟動 writer 會話**（SCStream 時間戳不從 0 開始，固定 `.zero` 會開頭空白/與麥克風軌錯位）→ `input.append(sampleBuffer)`（寫入前檢查 `isReadyForMoreMediaData`） |
+| 啟動採集 | 私有立體聲 tap 排除本程序播放。聚合裝置的唯一輸入是 tap，讀實際 PCM 格式後啟動 I/O |
+| I/O 回撥 | 複製 HAL 借出的 PCM。寫入佇列將各輸出裝置的緩衝統一為 48 kHz 雙聲道，用首包 host time 啟動 writer。佇列積壓時有界丟包並報告 |
 | `rotateWriter()` | 分片輪轉：關閉當前 AVAssetWriter、開啟新分片檔案（非同步） |
 
 **寫入格式**：AVAssetWriter 輸出 WAV/PCM，48kHz、2 聲道、16-bit、`expectsMediaDataInRealTime = true`。
 
 **狀態機與清理（重要）**：採集狀態是顯式的 `idle / starting / running / reconnecting / stopping / failed`，**清理依據是「資源是否存在」而不是某個布林標誌**：
 
-- `start()` 先安裝 `SCStream`/writer，再 `await startCapture()`；`startCapture()` 拋錯時立即回滾（停流 + finalize writer + 歸還 idle），不把殘留 writer 留在狀態裡。
-- SCStream 異常停止回撥只把狀態標為 `failed`，**保留** writer/stream 引用：writer 仍需在 `stop()` 裡 finalize（否則當前分片容器不完整、檔案控制代碼洩漏），喚醒重連也依賴它繼續寫當前分片。
+- 啟動失敗、超時或取消時，撤銷當前 tap 並在其控制佇列依次釋放 I/O 回撥、聚合裝置和 tap。
+- 執行中斷保留當前 writer，停止時封存 WAV。喚醒時重建 tap，收到首個成功寫入的樣本後確認恢復。
 - `stop()` 冪等：沒有資源就是空操作，並且只在仍處於 `stopping` 時歸位 `idle`，不會踩掉併發啟動的新會話。
-- 舊實現只有單個 `isCapturing` 標誌且 `stop()` 以它為準，上述兩條路徑都會判定「無需清理」直接返回，遺留未 finalize 的分片與舊 stream。
 
 **睡眠恢復與告警**：
 
 - 事件攜帶採集代次；停止、重連和 writer 輪轉會使舊代次失效。`MeetingRecorderService` 在 MainActor 接收事件時同時複查錄音會話及採集代次，舊回撥不得覆蓋恢復結果或汙染下一次錄音。主動停止/替換的舊流回撥只記 debug；有效斷流日誌記錄錯誤域與錯誤碼。
-- 睡眠恢復按本次聲源與仍存在的資源判斷，不依賴瞬時 `capturing`（斷流可能先於睡眠通知）。使用者主動停止系統共享後不因睡眠喚醒自動重開共享。恢復由 30 秒看門狗兜底，超時/取消撤銷對應恢復代次；遲到新流不得重新接管。
+- 睡眠恢復按本次聲源與仍存在的資源判斷，不依賴瞬時 `capturing`（斷流可能先於睡眠通知）。恢復由 30 秒看門狗兜底，超時/取消撤銷對應恢復代次；遲到新流不得重新接管。
 - 新流啟動且 writer 可寫後仍處於等待確認狀態，成功寫入首個音訊樣本才確認恢復；睡眠間隙的麥克風靜音補寫繫結原檔案，停錄或換片後不再向另一檔案繼續補寫。
 - [RecordingCaptureHealth.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Models/RecordingCaptureHealth.swift) 分開記錄當前狀態與歷史影響：系統音訊（睡眠、斷流、寫入失敗、丟樣本）與麥克風裝置（`unavailable / recovering / active`）各一組。恢復只更新橫幅與「當前狀態」，**不清除曾經缺口的記錄**；恢復成功後 `MeetingRecorderService` 結算獨立儲存的「麥克風恢復失敗」告警，保留磁碟/寫入等其他錯誤，避免同一次恢復故障在停錄時重複提示。停止時彙總最終影響，不重複顯示「錄音將繼續」的舊提示。`RecordingCaptureReport` 儲存觀察到的音軌中斷區間、恢復確認、麥克風最近成功寫入時間與區間內靜音證據；這些區間不等於精確的聲音丟失時長。正常切換並立即恢復不生成缺口記錄；全程靜音且已恢復的中斷按資訊展示，不宣稱丟失說話內容。同類實時告警去抖，不同故障互不遮蔽。
 
@@ -189,7 +192,7 @@ C 回撥橋接：`Unmanaged.passUnretained` 傳 self，回撥內 `Task { @MainAc
         ├─ 磁碟預檢（≥500MB，不足拋錯）
         ├─ 原子建目錄 ~/Documents/Memozia/yyyy-MM/yyyyMMddHHmmss[-N]/（分片直接在條目目錄）
         ├─ source == .microphone → MicCaptureService.start（engine+tap）
-        ├─ source == .systemAudio → SystemAudioCaptureService.start（SCStream）
+        ├─ source == .systemAudio → SystemAudioCaptureService.start（Core Audio tap）
         ├─ source == .mixed → 兩路並行
         ├─ 啟動 elapsed 計時器 + 磁碟複檢定時器（<1GB 警告、<200MB 請求停止儲存）
         ├─ 啟動 AppMuteDetector（AX 輪詢）+ MicMuteMonitor（CoreAudio）

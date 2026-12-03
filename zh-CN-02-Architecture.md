@@ -28,7 +28,7 @@
 │  服务层  Services/（状态型服务多为 @MainActor @Observable）   │
 │  ① 录音采集：MeetingRecorderService（总控）                        │
 │     ├ MicCaptureService（AVAudioEngine）                          │
-│     ├ SystemAudioCaptureService（ScreenCaptureKit）               │
+│     ├ SystemAudioCaptureService（Core Audio tap）               │
 │     ├ AppMuteDetector（AX 轮询）/ MicMuteMonitor（CoreAudio）      │
 │     └ AudioConverter（时长/转换）                                  │
 │  ② 转写管线：WhisperLocalService / WhisperAPIService              │
@@ -169,10 +169,12 @@ macOS 进程入口依次处理 `calibrationHook`、`backgroundWorkerHook`、`run
 |---|---|
 | `.background_task_queue.json` | 可配置存储根目录下的持久队列；条目含 kind、folderName、配置 ID/快照及入队时间 |
 | STT 快照 | 保存模型、语言和后处理配置；API Key 不落 JSON，执行时从 Keychain 读取 |
-| LLM 配置 | 按配置 ID 查找；失配时的 active/首个配置回退见 `execute`，不是快照锁定所有 LLM 参数 |
+| LLM 配置 | `LLMTaskApproval` 记录配置 ID 和端点摘要。配置缺失或端点改变时保留任务，不切换服务。请求执行期间使用不可变快照。 |
 | 队列写入 | 临时文件替换；读改写使用 flock，消费交接另由握手协调。锁文件打不开或超时则明确失败、不执行修改；损坏队列隔离后尝试备份恢复，不把读失败当空队列覆盖 |
 | `inProgressID` | 崩溃后清除执行标记，未出队条目视为待续跑；入队按类型和目标幂等去重 |
 | PID / stop 文件 | `.background_worker.pid` 与 `.background_worker_stop` 协调存活、停止与接管 |
+
+前台转写和总结登记本次执行的队列 UUID，成功或用户取消时按 UUID 出队，失败时保留并退避。后台续跑由 `BackgroundWorker.drainQueue` 认领并结算已有条目；主应用中同时发起的消费请求共用一次消费循环，也会跳过前台正在执行的 UUID。
 
 worker 先恢复分片（不开数据库），再创建自己的 ModelContext 消费队列；不跨进程传 `@Model` 对象。
 队列处理由 MainActor Task 与 RunLoop 驱动，不可阻塞主线程使业务回调死锁；当前轮询细节见 `run`。
@@ -180,7 +182,11 @@ worker 先恢复分片（不开数据库），再创建自己的 ModelContext �
 快捷笔记在 worker 中生成内容并保存待办，不触发需要界面的提醒事项授权/写入流程。
 主应用可复用 `drainQueue` 兜底续跑；异常接管、退出、恢复与双实例回归见 [技术债](https://github.com/oceanix-pr/Memozia/blob/main/docs/TECH_DEBT.md)。
 
+后台总结使用 `LLMTaskApproval` 保存配置 ID 与已批准端点摘要。前台重试及 worker 共用 `resolve(in:)`，配置被删除或端点改变时保留任务并报告稳定失败码。请求开始时生成不可变配置快照，后续总结与自动标题沿用该快照。旧队列缺少端点授权时，明确指定的内置模型可恢复，其他总结保留并提示用户重新发起。
+
 ### 3.4 应用内处理队列（TaskCenter）
+
+`EntryProcessingSteps` 保存条目 ID 和模型配置标识，执行或重试时读取当前数据。失败历史只弱引用原窗口的上下文和 ViewModel。取消只传给已取得资源槽、仍持有对应任务句柄的步骤。
 
 [TaskCenter.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/TaskCenter.swift) 是进程级单例（`@MainActor @Observable`），把应用内所有「可排队的处理任务」统一到一处调度与展示，与上文的 `BackgroundTaskQueue`（跨进程、守护进程消费）是**两套不同机制**：前者只活在主应用进程内，后者是磁盘持久队列。
 

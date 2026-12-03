@@ -38,13 +38,15 @@ macOS 菜单栏常驻控制中心（`NSStatusBar.system.statusItem`），在主�
 | `applyInterfaceLanguage(_:)` | 语言切换：空 = 跟随系统（清 AppleLanguages）；写偏好后询问重启 |
 | `availableLanguages` | 语言清单见源码与本地化资源，菜单显示各语言自称 |
 
-状态图标：使用 [MemoziaMenuBar.symbolset](https://github.com/oceanix-pr/Memozia/tree/main/Memozia/Resources/Assets.xcassets/MemoziaMenuBar.symbolset) 中的自定义 SF Symbol（03「折角纸页 + 声波」的单色线稿，Regular 字重，提供 Small / Medium / Large 三种比例），以 18pt 单色模板显示。`MenuBarController.menuBarImage` 缓存图像，`isTemplate = true` 让系统适配深浅色、高亮与对比度；资源缺失时记录错误并回退到系统波形图标。录音状态由菜单项文本表达（录音中／录屏中／静音），录屏时切换项显示「停止录制」。PRD 的 FR-12.1 仍写着随状态切换图标形态，与当前固定图标的实现有差异，本次保留现有状态表达方式。
+状态图标：使用 [MemoziaMenuBar.symbolset](https://github.com/oceanix-pr/Memozia/tree/main/Memozia/Resources/Assets.xcassets/MemoziaMenuBar.symbolset) 中的自定义 SF Symbol（A「柔角折页」单色线稿，Regular 字重，提供 Small / Medium / Large 三种比例），由 `MenuBarIconRenderer` 将可见笔画按实际像素边界归一化到 22pt 普通模板画布，可见轮廓约 18pt，并缓存 1×/2×/3× 表示。状态按钮仅显示图像且不缩放，避免系统将字体基线再次用于状态图标排版；普通与高亮状态均按可见像素核对居中。`MenuBarController.menuBarImage` 缓存图像，`isTemplate = true` 让系统适配深浅色、高亮与对比度；资源缺失时记录错误并回退到系统波形图标。录音状态由菜单项文本表达（录音中／录屏中／静音），录屏时切换项显示「停止录制」。PRD 的 FR-12.1 仍写着随状态切换图标形态，与当前固定图标的实现有差异，本次保留现有状态表达方式。
 
 ### 1.4 Dock 图标显隐
 
 `NSApp.setActivationPolicy(.regular / .accessory)` 切换；配合 AppDelegate 的 reopen/becomeActive 兜底（见 [02-整体架构](zh-CN-02-Architecture) §3）实现"点 Dock 图标即可恢复"。
 
 红色关闭按钮仍只隐藏窗口。全屏时不能直接 `orderOut`，否则会留下没有窗口的黑色全屏 Space；`HideOnCloseWindowDelegate` 等待进入/退出全屏动画完成，在 `windowDidExitFullScreen` 后的主队列下一轮隐藏，并继续转发 SwiftUI 原委托回调。恢复窗口会取消待隐藏请求；退出全屏失败时保留窗口并记录错误，允许重试。
+
+macOS 应用的「帮助」菜单同时提供使用帮助和「首次使用指引」。后者打开独立窗口，关闭后可再次从同一菜单打开。
 
 ## 2. GlobalHotkeyManager — 全局热键
 
@@ -109,7 +111,8 @@ extension MainActor {
 |------|------|----------|
 | 麦克风（NSMicrophoneUsageDescription） | 会议录音 | TCC 弹窗 |
 | 语音识别（NSSpeechRecognitionUsageDescription） | 系统语音转写（macOS 26+） | 按功能请求 TCC 授权 |
-| 屏幕录制 | 系统音频采集（SCStream）+ 截图（SCScreenshotManager） | 系统设置，**授权后需重启应用** |
+| 系统录音 | 其他应用播放的声音（Core Audio tap） | 仅系统音频与混合录音按需申请 |
+| 屏幕录制 | 截图和录屏（ScreenCaptureKit） | 首次截图或录屏时申请 |
 | 辅助功能（Accessibility） | AppMuteDetector AX 树轮询 | 系统设置 |
 | 提醒事项（NSRemindersUsageDescription） | 待办写入 EKReminder | TCC 弹窗 |
 | 网络客户端（entitlements） | 云端 API / 模型下载 | entitlements |

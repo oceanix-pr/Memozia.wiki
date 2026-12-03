@@ -6,6 +6,8 @@
 
 SwiftUI 视图层，NavigationSplitView 双栏布局。`@Observable` VM + SwiftData `@Query` 驱动。
 
+应用内品牌标题通过 `Localizable.xcstrings` 本地化：简体中文显示 `Memozia · 闻墨集`，繁体中文显示 `Memozia · 聞墨集`，其他语言仅显示 `Memozia`。设置「关于」的中文副标题也仅在中文界面显示；Finder、Dock 与应用文件名仍统一为 `Memozia`。
+
 ## 1. 视图清单
 
 | 视图 | 职责 |
@@ -40,16 +42,17 @@ body = dialogLayers                      // 弹窗/确认/导出/分享
   .modifier(LifecycleTasksModifier)      // 启动任务链（串行）
 ```
 
-内部分三层：`observerLayers`（NavigationSplitView + onReceive 通知监听 + onAppear 首屏）→ `sheetAndAlertLayers`（Privacy/Onboarding/Settings/Help 弹窗 + 错误 alert）→ 对话框层。
+内部分三层：`observerLayers`（NavigationSplitView + onReceive 通知监听 + onAppear 首屏）→ `sheetAndAlertLayers`（Privacy/ReleaseHighlights/Settings/Help 弹窗 + 错误 alert）→ 对话框层。
 
 ### 2.2 关键机制
 
 - **通知监听**：菜单栏录音控制、录音全局热键、截图热键/菜单、截图保存入库、截图权限/错误弹窗、设置/帮助/剪贴板笔记（完整表见 [02-整体架构](zh-CN-02-Architecture) §6）
-- **首屏门控**：`MemoziaPrivacyPolicy.needsConsent(...)`（同意布尔量 + 政策主版本号）→ PrivacyConsentView；`hasCompletedOnboarding` → OnboardingView；**大版本升级**（`onboardingCompletedVersion != currentAppVersion`）重新展示引导介绍新功能
-- **侧边栏**：`RecordingListView` + 工具栏（**导入音频/视频**、新建快捷笔记、截图〔仅专业模式〕、删除、重命名、同步磁盘数据、开始/停止会议录音）+ macOS 文件拖拽导入（`AudioImportValidator` 校验）
+- **首屏门控**：`MemoziaPrivacyPolicy.needsConsent` 核对同意状态与政策主版本。同意后可在空列表开始录音、导入文件、新建笔记或打开首次使用指引。普通模式首次录音时选择线上或面对面会议。
+- **资料库与新建笔记** 空库和未选中条目时都显示录音、导入和新建笔记。窗口变窄时，三个按钮改为纵向排列。新建面板用 ⌘Return 保存、Esc 取消。保存失败会在编辑器内显示原因并保留草稿。编辑器为空时可从剪贴板直接新建笔记。
+- **侧边栏**：`RecordingListView` + 工具栏（开始/停止会议录音、截图〔仅专业模式〕）+ macOS 文件拖拽导入（`AudioImportValidator` 校验）
 - **详情分流**：按选中项类型分流 `RecordingDetailView` / `QuickNoteDetailView`，注入转写/取消/LLM 配置/提醒列表等依赖
-- **处理队列接入**：详情列右上角工具栏常驻 `QueueToolbarButton`（图标随状态变化：有失败任务显示警示图标，否则按是否有活动任务区分；点击弹出 `QueuePanelView`）。RootView 的私有 extension 只做调度——把「转写 / 总结 / 润色标题 / 画面分析 / 拆解待办 / 一键处理」构造成 `TaskCenter` 的 Job/Step 投递，每个 Step 调用既有 ViewModel 方法并更新模型上的 `ProcessingStatus` 字段，并按上下文上报 `TaskErrorCode`（见 [02-整体架构](zh-CN-02-Architecture) §3.4）
-- **一键处理三入口**：列表右键菜单、录音/录屏详情**播放条右侧**按钮、快捷笔记「拆解待办」**旁**按钮，均走 `presentOneClickPreview(_:)` → `OneClickPreviewView` 预览 → `enqueueOneClick(_:plan:)` 入队，链路为「转写（默认跳过已完成的，只有显式勾选「重新转写」才重跑并先备份手动编辑）→ 画面分析（录屏 / 导入视频）→ 总结 → 拆解待办」；文字/图片笔记无音轨，链路为「总结 → 拆解待办」。录音/录屏默认会议总结，文字/图片笔记按概要总结，**待办只落盘不写入提醒事项**。入队后顶部横幅提供「查看队列」入口（通知 `openTaskQueuePanel` 由工具栏按钮响应）
+- **处理队列接入**：主工具栏提供导入与新建快捷笔记，收起侧栏后仍可使用。右上角的 `refreshLibraryButton` 用于同步磁盘与资料库，旁边常驻 `QueueToolbarButton`（图标随状态变化：有失败任务显示警示图标，否则按是否有活动任务区分；点击弹出 `QueuePanelView`）。RootView 的私有 extension 只做调度——把「转写 / 总结 / 润色标题 / 画面分析 / 拆解待办 / 一键处理」构造成 `TaskCenter` 的 Job/Step 投递，每个 Step 调用既有 ViewModel 方法并更新模型上的 `ProcessingStatus` 字段，并按上下文上报 `TaskErrorCode`（见 [02-整体架构](zh-CN-02-Architecture) §3.4）
+- **一键处理三入口**：列表右键菜单、录音/录屏详情**播放区**按钮、快捷笔记「拆解待办」**旁**按钮，均走 `presentOneClickPreview(_:)` → `OneClickPreviewView` 预览 → `enqueueOneClick(_:plan:)` 入队，链路为「转写（默认跳过已完成的，只有显式勾选「重新转写」才重跑并先备份手动编辑）→ 画面分析（录屏 / 导入视频）→ 总结 → 拆解待办」；文字/图片笔记无音轨，链路为「总结 → 拆解待办」。录音/录屏默认会议总结，文字/图片笔记按概要总结，**待办只落盘不写入提醒事项**。入队后顶部横幅提供「查看队列」入口（通知 `openTaskQueuePanel` 由工具栏按钮响应）
 - **`ListItem` 选中模型**：`.recording(AudioRecording)` / `.quickNote(QuickNote)` 联合类型，支持 macOS List 多选（批量删除/导出）
 - **导出子菜单**：转写与总结各自可导出 `.md` 或 `.pdf`（另保留复制文本与导出原始录音）。`.pdf` 走 `MarkdownPDFRenderer` 后台排版，排完再弹 `fileExporter`：排版不顶主线程，失败也能在用户选路径前弹错
 - **合并录音**：专业模式仅多选至少两笔纯录音时显示右键入口，混选视频或笔记不显示。`RecordingMergeRequest` 固定确认文案，明确合并目标与删除行为；执行时显示进度、暂时禁用内容操作，完成后选中最新录音。详情播放器以音频 URL 重建，原条目 ID 不变也能播放新文件。
@@ -59,17 +62,21 @@ body = dialogLayers                      // 弹窗/确认/导出/分享
 
 | 能力 | 说明 |
 |------|------|
-| 主体布局 | `.listStyle(.sidebar)` + **列表顶部自定义搜索框** + toolbar + `selectedListItems` 多选绑定 |
-| 自定义搜索框 | 钉在列表顶部，**替代系统 `.searchable`**（后者在 macOS 会并入窗口工具栏右上角按钮同区）。macOS 26+（macOS 27 同款设计语言）用 Liquid Glass（`glassEffect(.regular.interactive())`）悬浮玻璃面，旧系统回退 `.quaternary` 半透明填充 + 圆角；⌘F 聚焦、Esc 先清空再退出焦点；搜索保持 300ms 防抖，过滤后的列表内容身份决定是否重建 |
-| 全文搜索 | `FullTextSearch` 后台读取转写、总结、笔记文字/OCR、画面要点和待办；仅内存解密，不建立明文持久索引。命中显示片段，带录音时间的结果可定位播放；部分读取失败明确提示，旧任务取消或过期后不发布结果。大库性能需实测。 |
+| 主体布局 | 原生 `.listStyle(.sidebar)` 列表支持多选。侧栏理想宽度 320 pt，可在 240 至 400 pt 之间调整。 |
+| 自定义搜索框 | 顶部搜索框只过滤侧栏。⌘F 聚焦，Esc 先清空再退出。输入后等待 300 ms 搜索，清空时立即还原列表。进度和读取异常在搜索框附近显示。macOS 26 起使用系统玻璃效果，旧系统或开启减弱透明度、增强对比度时使用实色背景。 |
+| 全文搜索 | 每个侧边栏的 `FullTextSearch.Index` 在后台上下文分批读录音、笔记及待办。解密结果只在内存中缓存，限额 24 MiB；转写版本、笔记/总结内容和待办文件变更决定是否重读。结果保留可跳转的录音时间。 |
 | 窗口标题 | `navigationTitle` 恢复为「Memozia · 闻墨集」 |
 | 月份分组 | 按月分组展示，`expandedBinding` 控制折叠/展开 |
-| 列表刷新 | `listContentIdentity` 包含月份及组内有序条目 ID；增删、替换、重排和过滤结果变化时重建原生 List，避免旧行内容叠在新行上。选中项、搜索文本和月份折叠状态由列表外持有；标题、状态、待办数量变化不重建 List |
-| 行组件 | `deletableRenamableRow`：内联重命名 + 滑动删除 + 状态角标（转写中/已完成/失败） |
+| 列表刷新 | 月份分组的身份包含有序条目 ID。增删、重排或过滤只重建受影响的分组；列表保留选择和其他月份的展开状态。 |
+| 行组件 | 录音和笔记共用 `LibraryEntryRow`，支持内联重命名和滑动删除。`EntryIcon` 区分四种来源。`LibraryRowStatus` 优先显示待转写、转写中或失败，完成后显示已拆待办的数量或已总结状态。待办数表示已提取的总数。 |
 
 ## 4. RecordingDetailView — 录音详情
 
-工具栏（播放控制、导出、删除）+ 音频播放器（`AudioPlayerState` 封装 AVPlayer，进度条/跳转）+ Tab 切换 **TranscriptView / SummaryView**；导入过原视频的**专业模式**条目额外显示 **VideoUnderstandingView**「画面」Tab（普通模式不展示该页签，规则见 `RecordingDetailView.availableTabs(experience:hasVideoAttachment:)`）。播放进度条下方的 `WaveformStrip` 用 `WaveformAnalyzer` 在本机提取的峰值显示有声与静音区间，支持点击/拖动跳转；分析中与读取失败分别显示状态，音频原件缺失时不显示声波图。页签栏下方渲染共享 `LLMModelSelectorBar`（仅总结/画面页签显示，转写用 STT 配置不展示），取代此前两个子视图各画一份的同状态选择条（曾被误读为“两个下拉框”）；页内改选会写回全局活动大模型配置并持久化。**播放条右侧**提供「一键处理」按钮，点击先弹出 `OneClickPreviewView` 预览，确认后由宿主投递到处理队列。macOS 布局适配（参数顺序见 RootView 调用处）。
+`EntryDetailTitle` 显示条目标题并支持重命名。下一行是播放按钮、当前时间、进度条、总时长和「一键处理」。空间不足时「一键处理」移到下一行。播放状态由 `AudioPlayerState` 管理。选择「一键处理」后先在 `OneClickPreviewView` 预览，确认后才入队。
+
+转写和总结分别由 `TranscriptView` 和 `SummaryView` 展示。专业模式下有原视频的条目还显示「画面」页签，见 `RecordingDetailView.availableTabs(experience:hasVideoAttachment:)`。专业模式在总结和画面页签下方共用 `LLMModelSelectorBar`，改选后写回全局活动大模型配置。
+
+播放进度条下方的 `WaveformStrip` 使用 `WaveformAnalyzer` 在本机提取的峰值，支持点击和拖动跳转。分析中和读取失败分别显示状态，音频原件缺失时不显示声波图。
 
 录音保存完成后，RootView 复用刷新结果的非模态横幅，按信息/提醒显示图标，8 秒后收起；「查看详情」定位相应条目并展开 `captureReportSection`。录音详情从目录中的 `capture_report.json` 恢复音轨中断区间、恢复状态与静音证据；读取失败明确显示，不能当成无异常。录音中未恢复问题使用常驻横幅及「检查设备」，实际保存失败保留错误对话框与 Finder 入口。
 
@@ -81,7 +88,7 @@ body = dialogLayers                      // 弹窗/确认/导出/分享
 |------|------|
 | 展示/编辑切换 | `isEditing` 切换 Markdown 展示 / TextEditor 编辑；`transcriptVersion` 计数**驱动缓存重建**（编辑保存后 +1） |
 | Markdown 渲染 | 展示段数、**搜索高亮**（匹配片段渲染）、调用 MarkdownView |
-| 底部操作栏 | 编辑、**查找替换**（TextFindReplace）、搜索、复制、**声纹标记**（说话人注册入口 → VoiceprintStore 流程 A）、保存草稿 |
+| 底部操作栏 | 阅读时可搜索、转写、复制、编辑并按条件标记声纹。Return 定位下一个匹配段落，Esc 清除搜索。窄窗口中搜索框与按钮分行。编辑时提供查找替换、取消和保存。 |
 
 ## 6. SummaryView — 总结视图
 
@@ -89,7 +96,7 @@ body = dialogLayers                      // 弹窗/确认/导出/分享
 |------|------|
 | 主体 | 流式输出区 + 编辑模式 + 待办列表 + sheet 弹窗（模型选择条由详情页共享） |
 | 流式渲染 | `StreamingMarkdownView` 最多每 200ms 合批，在后台解析并展示 Markdown；切走时取消后台解析，结束后切换正式展示 |
-| 底部操作栏 | **会议总结/概要总结双按钮**（已有总结时为两个重新生成按钮，模板由用户显式选择、进行中禁用）、复制、编辑、**拆解待办**（→ 待办列表 sheet → 写入提醒事项） |
+| 底部操作栏 | 普通模式提供生成总结，专业模式可分别生成会议总结和概要总结。窄窗口用不同图标区分两种模板。保留总结历史、复制、编辑和拆解待办等按状态开放的操作。 |
 
 ## 7. VideoUnderstandingView — 视频理解
 
@@ -97,7 +104,11 @@ body = dialogLayers                      // 弹窗/确认/导出/分享
 
 ## 8. QuickNoteDetailView — 快捷笔记详情
 
-图片预览 / 文字编辑 + AI 总结（流式）+ 待办提取 + 重命名/删除。与 RecordingDetailView 同构但面向 QuickNote 实体。底部操作栏在「拆解待办」**旁**提供「一键处理」（概要总结 → 拆解待办，先经 `OneClickPreviewView` 预览再入队）。顶部的模型选择器写回**全局活动大模型配置**并持久化（`SettingsViewModel.setActiveLLMConfig`），与设置页、录音详情的模型选择是同一份偏好，重开笔记或重启应用后保持一致。
+笔记和录音共用 `EntryDetailTitle`。标题下方是生成总结、拆解待办和「一键处理」，只有「一键处理」使用突出样式。它先展示 `OneClickPreviewView`，确认后按概要总结、拆解待办的顺序入队。专业模式下，模型选择器与处理按钮按可用宽度分行，改选模型由 `SettingsViewModel.setActiveLLMConfig` 持久化，与设置页和录音详情共用。
+
+图片预览和全屏视图通过 `NoteImageLoader` 在后台按显示像素下采样。内存缓存按解码后的字节数计费，键包含文件版本与目标尺寸；重新标注后刷新原条目的图像。
+
+「文字内容」使用 `MarkdownView` 渲染标题、列表、代码块、引用、表格和行内格式，正文与总结使用相同的默认字号，保留正文中的单个换行。编辑和一键复制使用 Markdown 原文。
 
 ### 8.1 文字笔记转语音
 
@@ -130,7 +141,11 @@ sidebar（分组列表，顶部带「设置与命令」搜索框）+ detail（�
 | dictionary 词典 | 词条可视化管理（新建/编辑/删除）、**从声纹同步**、**更新去标识化**（PIIScanService） |
 | voiceprints 声纹 | 声纹库管理（查看/删除） |
 | data 数据 | 存储目录、磁盘同步；iCloud 同步当前未启用（无状态入口） |
-| about 关于 | 版本、隐私政策与同意管理、开源许可；配置更新源后显示更新控制 |
+| about 关于 | 版本、隐私政策与同意管理、开源许可、用户反馈，以及配置更新源后显示的更新控制 |
+
+「用户反馈」优先列出邮件客户端，也可选择已注册处理邮件链接的浏览器。用户在所选应用中审阅草稿并确认发送。反馈表单保留到手动关闭，方便更换客户端重试。[FeedbackView](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Views/Settings/FeedbackView.swift) · [MemoziaContact](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/MemoziaContact.swift)
+
+每条录音可在转写页指定口语与中文输出字形；纪要语言可在录音总结页、笔记详情或一键处理预览内设置。条目文件夹的 `languages.json` 保存这些选择，缺少此文件时沿用转写设置及原文语言。
 
 ### 9.3 普通模式的渐进披露
 
@@ -151,8 +166,8 @@ sidebar（分组列表，顶部带「设置与命令」搜索框）+ detail（�
 
 ## 11. HelpView / OnboardingView / PrivacyConsentView
 
-- **HelpView**：内置帮助，覆盖会议录音（含「录音开始时静音麦克风」预设与采集完整性报告）、导入、快捷笔记、转为语音、转写、声纹识别、总结、AI 待办、智能截图、菜单栏/后台录音、录音管理、数据隐私、快捷键；「快捷键」小节不硬编码，由 `AppCommandCatalog.shortcutReferenceIDs` 生成（名称与当前快捷键同上）
-- **OnboardingView**：功能特性引导页（大版本升级重新展示）。普通模式使用精简主链路页面，Pro 保留完整功能介绍（「快捷笔记」页含转语音说明）。引导页**不再引导下载模型**：转写与说话人区分的模型准备都发生在实际使用时（系统语音识别按语言资产按需安装，说话人分离模型由 `SpeakerDiarizationService.ensureModelsReady` 首次使用时自动下载，失败则提示并降级为不做分离）。
+- **HelpView**：按本地化标题和正文搜索，结合体验模式、界面语言和实际快捷键显示可用操作。录音问题显示当前会议场景及系统权限入口，纪要问题显示活动模型和设置入口。
+- **OnboardingView**：通过 macOS「帮助 → 首次使用指引」打开独立窗口，可随时重读或关闭。普通模式与专业模式使用各自的教程。主/次版本升级只展示与当前版本、模式匹配的 `ReleaseHighlightsView`。
 - **PrivacyConsentView**：首启隐私同意（数据收集、权限用途、传输、本地存储、屏幕共享说明、用户权利、第三方服务约束；`interactiveDismissDisabled` 强制选择）
 
 ## 12. iOS 分享扩展（已下线）

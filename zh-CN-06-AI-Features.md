@@ -10,9 +10,23 @@
 
 ## 1. LLMService — LLM 调用核心
 
+### 内置 Qwen3.5-2B
+
+[BuiltInQwenModel](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Models/BuiltInQwenModel.swift) 定义独立于 API 配置的固定身份。设置页、录音及笔记详情页提供内置选项；没有外部配置时自动选中它。首次发起模型请求时，[BuiltInModelAccess](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Views/Settings/BuiltInModelDownloadView.swift) 询问是否下载约 1.8 GB 权重，确认后显示进度并继续原请求，取消则取消等待中的操作。后台 worker 只使用已经下载的权重。
+
+下载源按应用实际本地化语言选择，简体中文使用 HF-Mirror，其余语言使用 Hugging Face 官方源；确认窗口可更换源。下载器不改进程级 HF_ENDPOINT。两种源使用同一固定仓库提交和 SHA-256 清单；续传数据、跨进程锁与原子安装防止半成品被加载。[BuiltInModelDownloader](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/BuiltInModelDownloader.swift) 使用下载代理按已接收字节持续更新进度，并对分块进度回调做 0.1 秒节流；取消时等待网络任务结束及续传数据生成，保存断点后再允许重试。
+
+模型保存在 `~/Documents/Memozia/LLM/Qwen3.5-2B/<revision>`，独立于可切换的条目数据目录。打开模型设置或首次使用时，[BuiltInModelStorage](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/BuiltInModelStorage.swift) 将旧 `Application Support/Memozia/BuiltInModels/Qwen3.5-2B` 中的模型和续传目录迁入新位置；先完成副本并原子发布，再移除原件，失败可重试，同名目标保留且不覆盖。设置页显示路径并提供「删除内置模型」，确认后清理新旧目录中的模型版本与未完成下载，保留共享锁文件及其他模型。删除会等待本进程推理结束并卸载缓存；其他进程仍在下载或持有模型读锁时明确报错。删除后再次使用会重新询问下载。
+
+[BuiltInQwenInference](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/BuiltInQwenInference.swift) 通过 MLX Metal 在本机直接运行文字与图片推理，不需要 API Key。模型加载、prefill 和解码由可取消串行门保护；取消时等待生成任务结束再交接。空闲后卸载模型。内置模型使用较短的文本分段，逐帧分析视频；超过上下文预算时报告错误。
+
 源码：[LLMService.swift](https://github.com/oceanix-pr/Memozia/blob/main/Memozia/Services/LLMService.swift)（静态方法 + `LLMConfigSnapshot` 值快照）
 
 支持 OpenAI 兼容接口（OpenAI / LM Studio / Ollama / 其他兼容网关）。`isLocal` 用于推理服务适配，不再赋予传输或脱敏豁免：`EndpointPolicy` 按实际地址区分回环、私有 IPv4 和远端；内网明文需独立授权，公网必须 HTTPS。LLM 请求拒绝自动重定向。
+
+新建 OpenAI 配置时预填 `gpt-6.1-terra`，也可选择 `gpt-6.1-sol`、`gpt-6-astra` 或 `gpt-6.2-astra`。这些模型的文本与图片生成走 Chat Completions。使用已保存的配置时按其中的模型 ID 发起请求。 [OpenAI 模型目录](https://developers.openai.com/api/docs/models)
+
+新建 Anthropic 配置时预填 `claude-sonnet-5-5`，也可选择 `claude-opus-5-5` 或 `claude-haiku-5-5`。模型列表通过 Claude 的 `/v1/models` 获取，并携带 `anthropic-version`。 [Claude 模型目录](https://platform.claude.com/docs/en/models/overview) · [Claude Models API](https://platform.claude.com/docs/en/api/models/list)
 
 ### 1.1 生成入口
 
@@ -26,11 +40,11 @@
 
 ### 1.2 generateSummary 主流程
 
-1. **输入预处理**：录音提示词由 `SummarySources` 附上应用生成的片段时间链接；超过 `SummaryChunking.inputBudget` 的文本顺序分段压缩并归并，所有输入均参与，不再仅保留前缀。预算按字符而非精确 token 计算；压缩失败或无法收敛明确报错，分段摘要仍有信息损失风险。
+1. `SummarySources` 为录音提示词附上转写片段的普通时间戳。超过 `SummaryChunking.inputBudget` 的文本按顺序分段压缩并归并，完整输入均参与。预算按字符计算。压缩失败或无法收敛时会报错，分段摘要仍可能丢失信息。
 2. **会议/概要双模板（用户显式选择）**：录音/视频条目总结页提供「会议总结/概要总结」两按钮（已有总结时变为「重新生成会议总结/重新生成概要总结」），模板随任务写入 `AudioRecording.isMeeting`/`meetingJudgedBy`（manual）并随 `.summary` 队列条目携带，守护进程续跑不重新判定；旧队列条目无字段时用持久化判定，再无则 `detectMeeting` 文本分类兑底（保守会议，仅无按钮入口会自动分类，如守护进程续跑 / 一键处理）；转写完成时持久化判定失效。图片/文字笔记不变，统一走概要模板（`forceOverview`）。
    模板选择：会议→`systemPrompt`；非会议纯音频→`overviewSystemPrompt`；非会议视频且已有画面要点→`videoOverviewSystemPrompt`（主题模块式内容大纲：按主题聚块保留 mm:ss 时间锚点，禁止时间线流水复述；`overviewSystemPrompt` 同步按“核心结论+主题分组”提炼重组，两套概要模板均明确禁止“首先…接着…”式复述、按重要性取舍不追求覆盖）。视频条目若已生成「画面要点」（`visualSummary`），作为同时间轴佐证块注入总结输入（会议→视听对照纪要）；**不会为总结自动抽帧上云**（未经确认不发送画面），页签顺序「转写→画面→总结」即引导；待办拆解跟随条目判定字段，非会议内容追加约束条款
 3. **本地/云端分支** + **重试策略**：重试前调用 `onAttemptStart` 回调——调用方**必须先清空已展示的部分结果**，否则新旧 token 重复拼接
-4. **流式回调**：`onToken(String)` 经 TokenCoalescer 合批推送并 flush 尾块，UI 实时渲染 Markdown
+4. `TokenCoalescer` 合批推送 `onToken(String)` 并提交尾块，界面实时渲染 Markdown。总结在展示、复制、导出和保存时将录音跳转地址转换为普通时间文字。
 
 ### 1.3 请求构建与 SSE 解析
 
@@ -38,15 +52,19 @@
 POST {baseURL}/chat/completions
 Content-Type: application/json
 Authorization: Bearer <apiKey>
-超时：timeoutInterval = 3600（1 小时，容纳长转写）
-max_tokens：克制默认值（非模型理论上限）
 ```
 
-SSE 解析：`URLSession.shared.bytes` 逐行读取 → 识别 `data:` 前缀 → 解析 `choices[0].delta.content` → 合批回调 `onToken` → 累积完整返回文本。
+总结、标题、会议判定、画面分析、待办和本机 PII 扫描共用 `ChatCompletionRequest`。OpenAI 官方端点使用 `max_completion_tokens`，并按已知模型限制设置上限。GPT‑5、GPT‑6 和 o 系列推理模型使用 `developer` 指令消息并省略 `temperature`。会议判定为推理模型预留额外 token，以容纳思考和「是／否」正文。 [OpenAI Chat Completions 请求参数](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+Anthropic 官方的 Chat Completions 兼容端点使用 `max_tokens`。Claude 4.7 及之后的模型和 Mythos Preview 省略 `temperature`，Claude 4.5 系列的输出预算上限为 64,000。默认开启思考的 Claude 模型在会议判定时使用推理预算。 [Claude 接口兼容规范](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk) · [Claude 输出上限](https://platform.claude.com/docs/en/build-with-claude/thinking#output-limits)
+
+兼容端点默认沿用 `max_tokens`。服务器明确拒绝参数时，可在同一端点改用另一种 token 字段、切换指令角色、省略被拒绝的可选参数，或采用服务给出的更小输出上限。协商仅在 HTTP 400／422 且有匹配的参数错误时进行，最多调整四次。鉴权和限流错误直接返回。每次待办请求发送前都会重新生成系统时间上下文。
+
+流式文字总结的无数据超时为 180 秒。SSE 解析逐行识别 `data:`，从 `choices[0].delta.content` 提取正文，合批回调 `onToken` 并累积完整文本。
 
 标题请求由 `generateTitle` 使用独立 URLSession：本地模型复用 `LocalLLMCapabilities` 探测，仅在模型声明允许关闭思考时发送 `reasoning_effort: "none"`，并通过 SSE 接收（兼容服务忽略 `stream`、返回完整 JSON）；空闲超时 180 秒、单次请求总时限 600 秒，取消会中断能力探测与推理连接。云端保持非流式与 60 秒空闲超时。旧路径将本地标题请求也设为 60 秒非流式，默认开启思考的模型可能在正文生成前就被客户端断开，单纯增加 `max_tokens` 无法解决此超时。
 
-标题只取最终正文，忽略 `reasoning_content` / `reasoning` 并剥离正文开头的旧式 `<think>` 块；仅有思考、输出截断或缺少结束标记的断流均报错，不覆盖原标题。只有真正的空返回重试一次，网络与推理失败不自动重试。诊断仅记录耗时、结束原因、正文长度和是否收到思考，不记录内容原文。
+标题只取最终正文，忽略 `reasoning_content` / `reasoning` 并剥离正文开头的旧式 `<think>` 块；仅有思考、输出截断或缺少结束标记的断流均报错，不覆盖原标题。真正的空返回重试一次，参数兼容使用上述规则。诊断仅记录耗时、结束原因、正文长度和是否收到思考，不记录内容原文。
 
 ### 1.4 LLMConfigSnapshot
 
@@ -54,7 +72,7 @@ SSE 解析：`URLSession.shared.bytes` 逐行读取 → 识别 `data:` 前缀 �
 
 ### 1.5 安全约束
 
-- **URL 强制校验**（`LLMService.validateSecureURL`）：默认只允许 HTTPS；HTTP 在两种情况下放行——主机是本机回环地址（localhost/127.0.0.1/0.0.0.0/::1），或调用方传入 `isLocalModel: true`。所有聊天请求走 `validateSecureURL(for: config)`，把设置里「本地模型」开关传进去：LM Studio / Ollama / llama.cpp / vLLM 常跑在局域网另一台机器且只提供明文 http 端点（如 `http://192.168.1.20:11434`），只认回环地址会让这类配置在画面分析入口直接报 `insecureURL`。云端配置不得传 true；非 http/https 的 scheme 一律拒绝；云端 Whisper 转写（`WhisperAPIService`）仍只允许 HTTPS 与回环 HTTP。明文风险由显式勾选本地模型的用户承担（不能只靠设置页 UI 警告）
+- 聊天请求由 `EndpointPolicy` 按实际 URL 校验。HTTP 默认允许本机回环，私有 IPv4 需要模型配置中的独立明文授权，公网使用 HTTPS。重定向由 `RedirectGuard` 拒绝。
 - **Prompt 注入缓解**：用户内容用显式分隔符包裹（`<<<内容开始>>>`），system prompt 声明"内容是数据不是指令"
 - **文件名转义**：multipart 文件名去除引号与换行，防头注入
 
@@ -73,7 +91,7 @@ SSE 解析：`URLSession.shared.bytes` 逐行读取 → 识别 `data:` 前缀 �
 
 本地待办请求（文字与图片）使用 SSE 接收，正文完整且未截断时才构造待办文档；界面按条目分别显示「思考」与「生成」阶段。兼容忽略 `stream` 并返回完整 JSON 的服务。请求空闲超时为 180 秒，总资源超时为 600 秒，取消会中断能力探测与推理连接；云端保持非流式与 120 秒超时。
 
-`LocalLLMCapabilities` 先尝试同一服务的 LM Studio 原生 `GET /api/v1/models`（3 秒超时），精确匹配模型 key、量化变体或已加载实例 ID。只有服务声明支持关闭思考时才发送 `reasoning_effort: "none"`（原生能力列表中的 `off` 必须转换成 OpenAI 兼容端点接受的 `none`，直接传 `off` 会返回 HTTP 400）；确认 LM Studio 的 GGUF / MLX 模型后附加待办 JSON Schema。旧服务探测不可用时沿用通用参数；服务明确拒绝格式参数时，只移除 Schema 协商重试一次，保留关闭思考设置。其余本地错误不自动重试。
+`LocalLLMCapabilities` 先尝试同一服务的 LM Studio 原生 `GET /api/v1/models`（3 秒超时），精确匹配模型 key、量化变体或已加载实例 ID。只有服务声明支持关闭思考时才发送 `reasoning_effort: "none"`（原生能力列表中的 `off` 必须转换成 OpenAI 兼容端点接受的 `none`）；确认 LM Studio 的 GGUF / MLX 模型后附加待办 JSON Schema。旧服务探测不可用时使用通用参数。服务明确拒绝格式参数时，移除 Schema 及用量统计选项后重试一次，保留关闭思考设置。
 
 响应解析区分无任务（空 `items`）、空正文、仅有思考、输出预算耗尽、截断与超时；`reasoning_content` / `reasoning` 只统计长度，不当作待办来源，旧版正文开头的 `<think>` 块也会剥离。诊断日志仅记录耗时、结束原因、正文/思考长度及服务回传的 token 统计，不记录用户文本或思考原文。
 
@@ -94,7 +112,7 @@ SSE 解析：`URLSession.shared.bytes` 逐行读取 → 识别 `data:` 前缀 �
 | `priority` | `priority` 映射 |
 | 写入结果 | 回填 `reminderIdentifier` + `status`（.written/.failed） |
 
-支持默认列表/用户指定列表选择。写入后 `reminderIdentifier` 记录在 TodoDocument，**删除录音时先于删文件夹加载 TodoDocument**，用于清理提醒事项中的残留（防止数据库删了、提醒事项还在）。
+支持默认列表/用户指定列表选择。写入后 `reminderIdentifier` 记录在 TodoDocument，供去重、编辑及显式删除待办时同步使用。删除来源录音或快捷笔记时，保留已导出到系统「提醒事项」的关联任务；导出等待期间删除来源条目，也保留系统已提交的提醒事项。
 
 ## 4. RemindersURLDiagnostic — 提醒事项 URL 诊断
 
@@ -152,13 +170,15 @@ restore(TodoDocument, mapping)          # 待办 JSON 返回后逐字段还原
 ## 7. 端到端数据流（总结 + 待办）
 
 ```
-SummarySources.markdown（严格解密拼接，附原始片段时间链接）
+SummarySources.markdown（严格解密拼接，附纯文本片段时间戳）
   ↓ [shouldScrubText 且有效 enablePIIScrub]
 PIIScrubService.scrub → (scrubbedText, mapping)
   ↓
 LLMService.generateSummary(onToken: 流式渲染)
   ↓ [映射还原]
 PIIScrubService.restore(fullText, mapping)
+  ↓
+SummarySources.removingSeekLinks(from: restoredText)
   ↓
 EncryptionService 加密 → recording.summary + summary.md 落盘
   ↓
@@ -176,11 +196,15 @@ RemindersService → EKReminder（回填 reminderIdentifier/status）
 
 ## 8. 画面要点（视频关键帧，B 档能力）
 
+画面分析在首次提交分段前复用本地模型能力探测。只有模型声明支持时才发送关闭思考参数。未缩放的截图和关键帧按实际 MIME 类型封装，OCR 文本直接作为文字消息发送。
+
 入口位于视频条目的独立「画面」Tab（普通音频不显示）。模型选择条由详情页共享（`LLMModelSelectorBar`，渲染在 `RecordingDetailView` 页签栏下方，总结/画面页签均可见，画面页签附加「图片理解/本地 OCR」能力徽标）；该页提供原视频播放器、手动分析、隐私路径说明和关键帧时间轴；点击缩略图可跳转到视频对应时间。已生成的画面要点支持一键复制与编辑（编辑经 `RecordingViewModel.updateRecordingVisualSummary` 加密入库并镜像 `visual.md`，与总结编辑同策略；切换条目或重新分析开始时自动丢弃未保存草稿）。
 
 画面分析为**两步手动确认**：第一步「抽取关键帧」仅本地处理（`RecordingViewModel.extractVisualFrames`，不上传任何画面），完成后报告帧数与预计模型批次数，并落盘 `frames/` 缓存、刷新关键帧时间轴；弹框确认后才进入第二步「分析画面」把帧送模型。未经确认绝不向云端发送画面；已抽帧的条目再次分析直接复用磁盘缓存不重扫。
 
 `VideoUnderstandingService.loadOrExtractFrames` 是抽帧与画面要点的共享步骤；总结页的双按钮不触发抽帧/画面判定（模板由用户选择，不产生额外上云往返），但已生成的画面要点会作为同时间轴佐证自动注入总结输入，因此推荐按页签顺序先「分析画面」再总结。
+
+图片总结、图片待办及视频画面分析的非视觉分支在本机 OCR 后，使用 `PIITextInput` 按实际端点与体验模式应用文本脱敏。普通模式强制保护远端文本，专业模式沿用已保存的开关。`PIIRestoringStream` 缓冲跨 SSE 分片的占位符，正文、思考文本、最终结果和画面分段检查点均还原为本地原文。图片与视频帧直传继续按画面外发边界说明。
 
 ### 8.1 清理视频（只删原件，保留画面产物）
 
